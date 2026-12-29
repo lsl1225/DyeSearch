@@ -1,5 +1,6 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility;
 using Dalamud.Plugin;
 using ECommons;
 using ECommons.Automation.UIInput;
@@ -27,6 +28,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly List<byte> shadeOrder = [];
     private readonly Dictionary<byte, List<DyeEntry>> dyesByShade = [];
 
+    private readonly List<DyeEntry> filteredDyes = [];
+    private string? lastSearch;
     private string search = string.Empty;
     private string selectionStatus = string.Empty;
     private int selectionGeneration;
@@ -105,6 +108,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             dyePanelVisible = true;
             dyePanelAddress = addon.Address;
             search = string.Empty;
+            lastSearch = null;
             selectionStatus = string.Empty;
             selectionGeneration++;
         }
@@ -164,54 +168,66 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.Separator();
         ImGui.Spacing();
 
-        var selectedStain = GetSelectedStain();
-        var normalizedSearch = search.Trim();
+        var filterChanged = search != lastSearch;
+        if (filterChanged)
+        {
+            lastSearch = search;
+            var filter = search.Trim();
+            filteredDyes.Clear();
+            foreach (var dye in dyes)
+            {
+                if (Matches(dye, filter))
+                    filteredDyes.Add(dye);
+            }
+        }
 
         if (ImGui.BeginChild("##DyeSearchList", Vector2.Zero, false))
         {
-            foreach (var dye in dyes)
-            {
-                if (!Matches(dye, normalizedSearch))
-                    continue;
+            if (filterChanged)
+                ImGui.SetScrollY(0f);
 
-                ImGui.PushID(dye.StainId);
-
-                ImGui.ColorButton(
-                    "##color",
-                    dye.Color,
-                    ImGuiColorEditFlags.NoTooltip,
-                    new Vector2(28f, 28f));
-
-                ImGui.SameLine();
-
-                var selected = selectedStain == dye.StainId;
-                var label = $"{dye.Name}  [{dye.StainId}]";
-
-                if (ImGui.Selectable(
-                        label,
-                        selected,
-                        ImGuiSelectableFlags.None,
-                        new Vector2(0f, 28f)))
-                {
-                    QueueSelectStain(dye);
-                }
-
-                if (ImGui.IsItemHovered())
-                {
-                    ImGui.BeginTooltip();
-                    ImGui.Text($"Stain ID: {dye.StainId}");
-                    ImGui.Text($"RGB: #{dye.Rgb:X6}");
-                    ImGui.Text($"Shade: {dye.Shade}");
-                    ImGui.Text($"SubOrder: {dye.SubOrder}");
-                    ImGui.EndTooltip();
-                }
-
-                ImGui.PopID();
-            }
+            var selectedStain = GetSelectedStain();
+            ImGuiClip.ClippedDraw(filteredDyes, dye => DrawDye(dye, selectedStain), 1, -1f);
         }
 
         ImGui.EndChild();
         ImGui.End();
+    }
+
+    private void DrawDye(DyeEntry dye, byte selectedStain)
+    {
+        ImGui.PushID(dye.StainId);
+
+        ImGui.ColorButton(
+            "##color",
+            dye.Color,
+            ImGuiColorEditFlags.NoTooltip,
+            new Vector2(28f, 28f));
+
+        ImGui.SameLine();
+
+        var selected = selectedStain == dye.StainId;
+
+        if (ImGui.Selectable(
+                dye.Label,
+                selected,
+                ImGuiSelectableFlags.None,
+                new Vector2(0f, 28f)))
+        {
+            QueueSelectStain(dye);
+        }
+
+        if (ImGui.IsItemHovered())
+        {
+            ImGui.BeginTooltip();
+            ImGui.Text($"Stain ID: {dye.StainId}");
+            ImGui.Text($"RGB: #{dye.Rgb:X6}");
+            ImGui.Text($"Shade: {dye.Shade}");
+            ImGui.Text($"SubOrder: {dye.SubOrder}");
+            ImGui.EndTooltip();
+        }
+
+        ImGui.PopID();
     }
 
     private static bool Matches(DyeEntry dye, string filter)
@@ -230,7 +246,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private static unsafe byte GetSelectedStain()
     {
         var agent = AgentColorant.Instance();
-        return agent == null ? (byte)0 : agent->CharaView.SelectedStain;
+        return agent == null ? (byte)0 : agent->CharaView.SelectedStain0;
     }
 
     private void QueueSelectStain(DyeEntry dye)
@@ -264,12 +280,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         var addon = GetDyeAddon();
         if (addon == null)
-        {
-            Retry(
-                () => TrySelectCategory(dye, generation, deadline),
-                "等待染色面板");
             return;
-        }
 
         var categoryIndex = shadeOrder.IndexOf(dye.Shade);
         if (categoryIndex < 0)
@@ -306,7 +317,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             selectionStatus = $"当前分类已就绪，正在定位 {dye.Name}";
             Schedule(
                 () => WaitForColorGrid(
-                    dye, generation, deadline, 0, 0, colorIndexOffset),
+                    dye, generation, deadline, null, colorIndexOffset),
                 UiPollDelay);
             return;
         }
@@ -339,15 +350,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         var addon = GetDyeAddon();
         if (addon == null)
-        {
-            Retry(
-                () => WaitForCategorySelected(dye, generation, deadline, categoryIndex),
-                "等待染色面板");
             return;
-        }
 
         var categoryButtons = FindCategoryButtons(addon);
-        if (categoryButtons.Count <= categoryIndex)
+        if (categoryButtons.Count <= categoryIndex || !IsNativeButtonChecked(categoryButtons[categoryIndex]))
         {
             Retry(
                 () => WaitForCategorySelected(dye, generation, deadline, categoryIndex),
@@ -355,19 +361,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
         }
 
-        if (!IsNativeButtonChecked(categoryButtons[categoryIndex]))
-        {
-            Retry(
-                () => WaitForCategorySelected(dye, generation, deadline, categoryIndex),
-                "等待分类切换完成");
-            return;
-        }
-
-        selectionStatus = $"分类已切换，等待颜色面板刷新";
+        selectionStatus = "分类已切换，等待颜色面板刷新";
 
         // 使用真实时间等待，避免高帧率下两三个 tick 只有十几毫秒。
         Schedule(
-            () => WaitForColorGrid(dye, generation, deadline, 0, 0, 0),
+            () => WaitForColorGrid(dye, generation, deadline, null, 0),
             CategorySettleDelay);
     }
 
@@ -375,8 +373,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         DyeEntry dye,
         int generation,
         long deadline,
-        ulong previousSignature,
-        int stableSamples,
+        ulong? previousSignature,
         int colorIndexOffset)
     {
         if (!IsSelectionActive(generation))
@@ -390,13 +387,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         var addon = GetDyeAddon();
         if (addon == null)
-        {
-            Retry(
-                () => WaitForColorGrid(
-                    dye, generation, deadline, previousSignature, stableSamples, colorIndexOffset),
-                "等待染色面板");
             return;
-        }
 
         if (!TryGetColorIndex(dye, colorIndexOffset, out var colorIndex))
         {
@@ -404,100 +395,34 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
         }
 
-        var colorList = FindColorList(addon, dye.Shade, colorIndex);
+        var colorList = FindColorList(addon, dye.Shade);
         if (colorList == null)
-        {
-            var lists = CollectLists(addon);
-            selectionStatus = lists.Count == 0
-                ? "等待原生颜色列表"
-                : $"等待原生颜色列表，已发现 {lists.Count} 个 List";
-            Schedule(
-                () => WaitForColorGrid(dye, generation, deadline, 0, 0, colorIndexOffset),
-                UiPollDelay);
-            return;
-        }
-
-        var info = colorList.Value;
-        if (info.ListLength <= colorIndex)
-        {
-            selectionStatus = $"等待颜色列表项目 {info.ListLength}/{colorIndex + 1}";
-            Schedule(
-                () => WaitForColorGrid(dye, generation, deadline, 0, 0, colorIndexOffset),
-                UiPollDelay);
-            return;
-        }
-
-        var signature = ComputeListSignature(info);
-        var nextStableSamples = signature == previousSignature
-            ? stableSamples + 1
-            : 0;
-
-        // UpdatePending/ScrollRefreshPending 在部分原生列表上可能长期保持，
-        // 因此只把它们作为诊断信息，不再作为阻塞条件。
-        if (nextStableSamples < 1)
-        {
-            selectionStatus = $"颜色列表正在稳定 {dye.Name}";
-            Schedule(
-                () => WaitForColorGrid(
-                    dye,
-                    generation,
-                    deadline,
-                    signature,
-                    nextStableSamples,
-                    colorIndexOffset),
-                UiPollDelay);
-            return;
-        }
-
-        SelectTargetColor(dye, generation, deadline, colorIndex, colorIndexOffset);
-    }
-
-    private void SelectTargetColor(
-        DyeEntry dye,
-        int generation,
-        long deadline,
-        int colorIndex,
-        int colorIndexOffset)
-    {
-        if (!IsSelectionActive(generation))
-            return;
-
-        if (HasTimedOut(deadline))
-        {
-            selectionStatus = $"选择失败：选择 {dye.Name} 超时";
-            return;
-        }
-
-        var addon = GetDyeAddon();
-        if (addon == null)
         {
             Retry(
-                () => SelectTargetColor(dye, generation, deadline, colorIndex, colorIndexOffset),
-                "等待染色面板");
-            return;
-        }
-
-        var colorList = FindColorList(addon, dye.Shade, colorIndex);
-        if (colorList == null)
-        {
-            selectionStatus = $"颜色列表发生变化，重新定位 {dye.Name}";
-            Schedule(
-                () => WaitForColorGrid(dye, generation, deadline, 0, 0, colorIndexOffset),
-                UiPollDelay);
+                () => WaitForColorGrid(dye, generation, deadline, null, colorIndexOffset),
+                "等待目标分类的颜色列表");
             return;
         }
 
         var info = colorList.Value;
-        var list = (AtkComponentList*)info.ListAddress;
-        if (list == null || list->ListLength <= colorIndex)
+        var signature = ComputeListSignature(info);
+        if (signature != previousSignature)
         {
-            selectionStatus = $"等待 {dye.Name} 对应的列表项目";
-            Schedule(
-                () => WaitForColorGrid(dye, generation, deadline, 0, 0, colorIndexOffset),
-                UiPollDelay);
+            Retry(
+                () => WaitForColorGrid(dye, generation, deadline, signature, colorIndexOffset),
+                $"颜色列表正在稳定 {dye.Name}");
             return;
         }
 
+        // 先识别网格再校验索引，避免越界时误选另一个较长的列表。
+        if (colorIndex < 0 || colorIndex >= info.ListLength)
+        {
+            selectionStatus = $"无法选择 {dye.Name}：索引 {colorIndex} 超出列表范围（共 {info.ListLength} 项）";
+            return;
+        }
+
+        // 本次采样和 SelectItem 在同一个回调内完成，无需再次遍历节点。
+        var list = (AtkComponentList*)info.ListAddress;
         if (list->GetItemDisabledState(colorIndex))
         {
             selectionStatus = $"目标颜色当前不可选择 {dye.Name}";
@@ -520,7 +445,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 generation,
                 deadline,
                 colorIndex,
-                colorIndexOffset),
+                colorIndexOffset,
+                info.ListAddress,
+                info.ListLength),
             ColorClickDelay);
     }
 
@@ -529,7 +456,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         int generation,
         long deadline,
         int colorIndex,
-        int colorIndexOffset)
+        int colorIndexOffset,
+        nint expectedListAddress,
+        int expectedLength)
     {
         if (!IsSelectionActive(generation))
             return;
@@ -542,24 +471,15 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         var addon = GetDyeAddon();
         if (addon == null)
-        {
-            Retry(
-                () => DispatchTargetColorClick(
-                    dye,
-                    generation,
-                    deadline,
-                    colorIndex,
-                    colorIndexOffset),
-                "等待染色面板");
             return;
-        }
 
-        var colorList = FindColorList(addon, dye.Shade, colorIndex);
-        if (colorList == null)
+        var colorList = FindColorList(addon, dye.Shade);
+        if (colorList == null || colorList.Value.ListAddress != expectedListAddress ||
+            colorList.Value.ListLength != expectedLength)
         {
             selectionStatus = $"颜色列表发生变化，重新定位 {dye.Name}";
             Schedule(
-                () => WaitForColorGrid(dye, generation, deadline, 0, 0, colorIndexOffset),
+                () => WaitForColorGrid(dye, generation, deadline, null, colorIndexOffset),
                 UiPollDelay);
             return;
         }
@@ -570,7 +490,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             selectionStatus = $"等待 {dye.Name} 对应的列表项目";
             Schedule(
-                () => WaitForColorGrid(dye, generation, deadline, 0, 0, colorIndexOffset),
+                () => WaitForColorGrid(dye, generation, deadline, null, colorIndexOffset),
                 UiPollDelay);
             return;
         }
@@ -651,60 +571,27 @@ public sealed unsafe class Plugin : IDalamudPlugin
         _ = Svc.Framework.RunOnTick(action, delay: delay);
     }
 
-    private static unsafe AtkUnitBase* GetDyeAddon()
+    private AtkUnitBase* GetDyeAddon()
     {
         var addon = Svc.GameGui.GetAddonByName(DyeAddonName);
         if (addon.IsNull || !addon.IsReady || !addon.IsVisible)
             return null;
 
-        return (AtkUnitBase*)addon.Address;
+        return addon.Address == dyePanelAddress ? (AtkUnitBase*)addon.Address : null;
     }
 
 
     private static bool IsNativeButtonEnabled(NativeButton info)
-    {
-        if (info.ButtonAddress == 0)
-            return false;
-
-        if (info.Type == ComponentType.RadioButton)
-        {
-            var radio = (AtkComponentRadioButton*)info.ButtonAddress;
-            return radio->AtkComponentButton.IsEnabled;
-        }
-
-        var button = (AtkComponentButton*)info.ButtonAddress;
-        return button->IsEnabled;
-    }
+        => info.ButtonAddress != 0 && ((AtkComponentRadioButton*)info.ButtonAddress)->AtkComponentButton.IsEnabled;
 
     private static bool IsNativeButtonChecked(NativeButton info)
-    {
-        if (info.ButtonAddress == 0)
-            return false;
-
-        if (info.Type == ComponentType.RadioButton)
-        {
-            var radio = (AtkComponentRadioButton*)info.ButtonAddress;
-            return radio->IsSelected;
-        }
-
-        var button = (AtkComponentButton*)info.ButtonAddress;
-        return button->IsChecked;
-    }
+        => info.ButtonAddress != 0 && ((AtkComponentRadioButton*)info.ButtonAddress)->IsSelected;
 
     private static void ClickNativeButton(AtkUnitBase* addon, NativeButton info)
     {
-        if (info.ButtonAddress == 0)
-            return;
-
-        if (info.Type == ComponentType.RadioButton)
-        {
-            var radio = (AtkComponentRadioButton*)info.ButtonAddress;
+        var radio = (AtkComponentRadioButton*)info.ButtonAddress;
+        if (radio != null)
             radio->ClickRadioButton(addon);
-            return;
-        }
-
-        var button = (AtkComponentButton*)info.ButtonAddress;
-        button->ClickAddonButton(addon);
     }
 
     private List<NativeButton> FindCategoryButtons(AtkUnitBase* addon)
@@ -715,18 +602,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var expectedCount = shadeOrder.Count;
 
         var preferred = buttons
-            .Where(x => x.Type == ComponentType.RadioButton && x.HasEllipticalCollision)
+            .Where(x => x.HasEllipticalCollision)
             .ToList();
 
         var row = FindBestHorizontalRow(preferred, expectedCount);
         if (row.Count >= expectedCount)
             return row;
 
-        var fallback = buttons
-            .Where(x => x.Type == ComponentType.RadioButton)
-            .ToList();
-
-        return FindBestHorizontalRow(fallback, expectedCount);
+        return preferred.Count == buttons.Count ? row : FindBestHorizontalRow(buttons, expectedCount);
     }
 
     private static List<NativeButton> FindBestHorizontalRow(
@@ -754,6 +637,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
             if (row.Count < expectedCount)
                 continue;
+
+            // 所有候选按钮都在同一行时，其他锚点只会产生相同结果。
+            if (row.Count == buttons.Count && row.Count == expectedCount)
+                return row;
 
             for (var start = 0; start <= row.Count - expectedCount; start++)
             {
@@ -798,26 +685,27 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return yVariance + gapVariance + sizeVariance;
     }
 
-    private NativeList? FindColorList(AtkUnitBase* addon, byte shade, int colorIndex)
+    private NativeList? FindColorList(AtkUnitBase* addon, byte shade)
     {
-        var lists = CollectLists(addon);
-        if (lists.Count == 0)
+        // 在采样和延迟点击前都确认分类，防止用户切换分类后点到同一位置。
+        var categoryButtons = FindCategoryButtons(addon);
+        var categoryIndex = shadeOrder.IndexOf(shade);
+        if (categoryIndex < 0 || categoryIndex >= categoryButtons.Count || !IsNativeButtonChecked(categoryButtons[categoryIndex]))
             return null;
 
-        dyesByShade.TryGetValue(shade, out var expectedDyes);
-        var expectedCount = expectedDyes?.Count ?? 0;
+        var categoryBottom = categoryButtons.Max(x => x.Y + x.Height);
+        var expectedCount = dyesByShade[shade].Count;
+        return ChooseColorList(CollectLists(addon), expectedCount, categoryBottom);
+    }
 
-        var categoryButtons = FindCategoryButtons(addon);
-        var categoryBottom = categoryButtons.Count == 0
-            ? float.MinValue
-            : categoryButtons.Max(x => x.Y + x.Height);
-
+    private static NativeList? ChooseColorList(List<NativeList> lists, int expectedCount, float categoryBottom)
+    {
         NativeList? best = null;
         var bestScore = double.MaxValue;
 
         foreach (var list in lists)
         {
-            if (list.ListLength <= colorIndex || list.ListLength <= 0)
+            if (list.ListLength <= 0)
                 continue;
 
             // 染色颜色区域是多列网格。多列属性越明显，优先级越高。
@@ -826,12 +714,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 list.NumVisibleColumns > 1 ||
                 list.ColumnStepX != 0;
 
-            var countPenalty = expectedCount > 0
-                ? Math.Abs(list.ListLength - expectedCount) * 500.0
-                : 0.0;
+            var countPenalty = Math.Abs(list.ListLength - expectedCount) * 500.0;
 
             var gridPenalty = gridLike ? 0.0 : 1500.0;
-            var positionPenalty = categoryButtons.Count > 0 && list.Y < categoryBottom - 4f
+            var positionPenalty = list.Y < categoryBottom - 4f
                 ? 1000.0
                 : 0.0;
 
@@ -840,7 +726,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var sizePenalty = list.Width < 40f || list.Height < 30f ? 500.0 : 0.0;
 
             // 精确匹配当前 Shade 的 Stain 数量时强烈优先。
-            var exactCountBonus = expectedCount > 0 && list.ListLength == expectedCount
+            var exactCountBonus = list.ListLength == expectedCount
                 ? -2000.0
                 : 0.0;
 
@@ -915,7 +801,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
                     result.Add(new NativeList(
                         listAddress,
-                        (nint)node,
                         node->NodeId,
                         node->ScreenX,
                         node->ScreenY,
@@ -925,16 +810,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
                         list->SelectedItemIndex,
                         list->ColumnCount,
                         list->ColumnStepX,
-                        list->ColumnStepY,
                         list->NumVisibleColumns,
                         list->NumVisibleRows,
                         list->NumVisibleItems,
                         list->ItemWidth,
                         list->ItemHeight,
-                        list->IsItemInteractionEnabled,
-                        list->IsItemClickEnabled,
-                        list->IsUpdatePending,
-                        list->IsScrollRefreshPending));
+                        list->IsItemInteractionEnabled));
                 }
             }
 
@@ -951,6 +832,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private static unsafe List<NativeButton> CollectTopLevelButtons(AtkUnitBase* addon)
     {
         var result = new List<NativeButton>();
+        if (addon->UldManager.NodeList == null)
+            return result;
+
         var addonScale = addon->Scale <= 0f ? 1f : addon->Scale;
 
         for (var i = 0; i < addon->UldManager.NodeListCount; i++)
@@ -964,7 +848,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 continue;
 
             var type = component->GetComponentType();
-            if (type != ComponentType.Button && type != ComponentType.RadioButton)
+            if (type != ComponentType.RadioButton)
                 continue;
 
             var width = MathF.Abs(node->Width * node->ScaleX * addonScale);
@@ -973,14 +857,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 continue;
 
             result.Add(new NativeButton(
-                (nint)(AtkComponentButton*)component,
-                (nint)node,
-                node->NodeId,
+                (nint)component,
                 node->ScreenX,
                 node->ScreenY,
                 width,
                 height,
-                type,
                 HasEllipticalCollision(component)));
         }
 
@@ -989,7 +870,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private static unsafe bool HasEllipticalCollision(AtkComponentBase* component)
     {
-        if (component == null)
+        if (component == null || component->UldManager.NodeList == null)
             return false;
 
         for (var i = 0; i < component->UldManager.NodeListCount; i++)
@@ -1017,6 +898,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
         byte Shade,
         byte SubOrder)
     {
+        public string Label { get; } = $"{Name}  [{StainId}]";
+
         public uint Rgb =>
             ((uint)Math.Round(Color.X * 255f) << 16) |
             ((uint)Math.Round(Color.Y * 255f) << 8) |
@@ -1025,21 +908,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private readonly record struct NativeButton(
         nint ButtonAddress,
-        nint NodeAddress,
-        uint NodeId,
         float X,
         float Y,
         float Width,
         float Height,
-        ComponentType Type,
-        bool HasEllipticalCollision)
-    {
-        public nint IdentityAddress => ButtonAddress != 0 ? ButtonAddress : NodeAddress;
-    }
+        bool HasEllipticalCollision);
 
     private readonly record struct NativeList(
         nint ListAddress,
-        nint NodeAddress,
         uint NodeId,
         float X,
         float Y,
@@ -1049,15 +925,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
         int SelectedItemIndex,
         short ColumnCount,
         short ColumnStepX,
-        short ColumnStepY,
         short NumVisibleColumns,
         short NumVisibleRows,
         short NumVisibleItems,
         short ItemWidth,
         short ItemHeight,
-        bool IsItemInteractionEnabled,
-        bool IsItemClickEnabled,
-        bool IsUpdatePending,
-        bool IsScrollRefreshPending);
-
+        bool IsItemInteractionEnabled);
 }
