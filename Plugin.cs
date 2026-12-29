@@ -289,17 +289,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
         }
 
-        var categoryButtons = FindCategoryButtons(addon);
-        if (categoryButtons.Count <= categoryIndex)
+        var categoryButton = FindPalette(addon, categoryIndex, out _);
+        if (categoryButton == null)
         {
             Retry(
                 () => TrySelectCategory(dye, generation, deadline),
-                $"等待颜色分类按钮 {categoryButtons.Count}/{shadeOrder.Count}");
+                "等待识别染色面板的分类和颜色列表");
             return;
         }
 
-        var categoryButton = categoryButtons[categoryIndex];
-        if (!IsNativeButtonEnabled(categoryButton))
+        if (!categoryButton->AtkComponentButton.IsEnabled)
         {
             Retry(
                 () => TrySelectCategory(dye, generation, deadline),
@@ -307,7 +306,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
         }
 
-        if (IsNativeButtonChecked(categoryButton))
+        if (categoryButton->IsSelected)
         {
             // 目标颜色已经位于当前分类时，不触发分类切换。
             // 仅 Shade == 2 的同分类选择补上 1 格。
@@ -322,7 +321,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
         }
 
-        ClickNativeButton(addon, categoryButton);
+        categoryButton->ClickRadioButton(addon);
         addon->Focus();
         selectionStatus = $"正在切换 {dye.Name} 所属分类";
 
@@ -352,8 +351,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (addon == null)
             return;
 
-        var categoryButtons = FindCategoryButtons(addon);
-        if (categoryButtons.Count <= categoryIndex || !IsNativeButtonChecked(categoryButtons[categoryIndex]))
+        var categoryButton = FindPalette(addon, categoryIndex, out _);
+        if (categoryButton == null || !categoryButton->IsSelected)
         {
             Retry(
                 () => WaitForCategorySelected(dye, generation, deadline, categoryIndex),
@@ -373,7 +372,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         DyeEntry dye,
         int generation,
         long deadline,
-        ulong? previousSignature,
+        NativeList? previousSample,
         int colorIndexOffset)
     {
         if (!IsSelectionActive(generation))
@@ -405,24 +404,23 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         var info = colorList.Value;
-        var signature = ComputeListSignature(info);
-        if (signature != previousSignature)
+        if (info != previousSample)
         {
             Retry(
-                () => WaitForColorGrid(dye, generation, deadline, signature, colorIndexOffset),
+                () => WaitForColorGrid(dye, generation, deadline, info, colorIndexOffset),
                 $"颜色列表正在稳定 {dye.Name}");
             return;
         }
 
         // 先识别网格再校验索引，避免越界时误选另一个较长的列表。
-        if (colorIndex < 0 || colorIndex >= info.ListLength)
+        if (colorIndex < 0 || colorIndex >= info.Grid.ListLength)
         {
-            selectionStatus = $"无法选择 {dye.Name}：索引 {colorIndex} 超出列表范围（共 {info.ListLength} 项）";
+            selectionStatus = $"无法选择 {dye.Name}：索引 {colorIndex} 超出列表范围（共 {info.Grid.ListLength} 项）";
             return;
         }
 
         // 本次采样和 SelectItem 在同一个回调内完成，无需再次遍历节点。
-        var list = (AtkComponentList*)info.ListAddress;
+        var list = (AtkComponentList*)info.Grid.ListAddress;
         if (list->GetItemDisabledState(colorIndex))
         {
             selectionStatus = $"目标颜色当前不可选择 {dye.Name}";
@@ -446,8 +444,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 deadline,
                 colorIndex,
                 colorIndexOffset,
-                info.ListAddress,
-                info.ListLength),
+                info.Grid),
             ColorClickDelay);
     }
 
@@ -457,8 +454,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         long deadline,
         int colorIndex,
         int colorIndexOffset,
-        nint expectedListAddress,
-        int expectedLength)
+        GridIdentity expected)
     {
         if (!IsSelectionActive(generation))
             return;
@@ -474,8 +470,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
 
         var colorList = FindColorList(addon, dye.Shade);
-        if (colorList == null || colorList.Value.ListAddress != expectedListAddress ||
-            colorList.Value.ListLength != expectedLength)
+        // SelectItem 会更新选中项，派发前只比较网格身份和长度。
+        if (colorList == null || colorList.Value.Grid != expected)
         {
             selectionStatus = $"颜色列表发生变化，重新定位 {dye.Name}";
             Schedule(
@@ -485,7 +481,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         var info = colorList.Value;
-        var list = (AtkComponentList*)info.ListAddress;
+        var list = (AtkComponentList*)info.Grid.ListAddress;
         if (list == null || list->ListLength <= colorIndex)
         {
             selectionStatus = $"等待 {dye.Name} 对应的列表项目";
@@ -534,26 +530,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return true;
     }
 
-    private static ulong ComputeListSignature(NativeList list)
-    {
-        var hash = new HashCode();
-        hash.Add(list.ListAddress);
-        hash.Add(list.NodeId);
-        hash.Add(list.ListLength);
-        hash.Add(list.SelectedItemIndex);
-        hash.Add(list.ColumnCount);
-        hash.Add(list.NumVisibleColumns);
-        hash.Add(list.NumVisibleRows);
-        hash.Add(list.NumVisibleItems);
-        hash.Add(list.ItemWidth);
-        hash.Add(list.ItemHeight);
-        hash.Add((int)MathF.Round(list.X));
-        hash.Add((int)MathF.Round(list.Y));
-        hash.Add((int)MathF.Round(list.Width));
-        hash.Add((int)MathF.Round(list.Height));
-        return unchecked((ulong)hash.ToHashCode());
-    }
-
     private bool IsSelectionActive(int generation)
         => generation == selectionGeneration;
 
@@ -580,307 +556,100 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return addon.Address == dyePanelAddress ? (AtkUnitBase*)addon.Address : null;
     }
 
-
-    private static bool IsNativeButtonEnabled(NativeButton info)
-        => info.ButtonAddress != 0 && ((AtkComponentRadioButton*)info.ButtonAddress)->AtkComponentButton.IsEnabled;
-
-    private static bool IsNativeButtonChecked(NativeButton info)
-        => info.ButtonAddress != 0 && ((AtkComponentRadioButton*)info.ButtonAddress)->IsSelected;
-
-    private static void ClickNativeButton(AtkUnitBase* addon, NativeButton info)
+    // 本机 ULD：容器 22 下是分类组 25（RadioButton 26..33）和 List 34。
+    // 按父节点关系识别整组，仅用组内 NodeId 顺序映射分类，允许插入其他节点。
+    // 只检查面板主 ULD，不进入下拉框、列表渲染器等内部组件。
+    private AtkComponentRadioButton* FindPalette(
+        AtkUnitBase* addon, int categoryIndex, out AtkComponentList* grid)
     {
-        var radio = (AtkComponentRadioButton*)info.ButtonAddress;
-        if (radio != null)
-            radio->ClickRadioButton(addon);
-    }
+        grid = null;
+        var count = shadeOrder.Count;
+        var manager = &addon->UldManager;
+        if (categoryIndex < 0 || categoryIndex >= count || manager->NodeList == null)
+            return null;
 
-    private List<NativeButton> FindCategoryButtons(AtkUnitBase* addon)
-    {
-        // 分类按钮在 ColorantColoring 的主 ULD 上。这里只扫描顶层，
-        // 避免递归后把颜色网格中的 RadioButton 错认成分类。
-        var buttons = CollectTopLevelButtons(addon);
-        var expectedCount = shadeOrder.Count;
-
-        var preferred = buttons
-            .Where(x => x.HasEllipticalCollision)
-            .ToList();
-
-        var row = FindBestHorizontalRow(preferred, expectedCount);
-        if (row.Count >= expectedCount)
-            return row;
-
-        return preferred.Count == buttons.Count ? row : FindBestHorizontalRow(buttons, expectedCount);
-    }
-
-    private static List<NativeButton> FindBestHorizontalRow(
-        IReadOnlyList<NativeButton> buttons,
-        int expectedCount)
-    {
-        if (expectedCount <= 0 || buttons.Count < expectedCount)
-            return [];
-
-        List<NativeButton>? best = null;
-        var bestScore = float.MaxValue;
-
-        foreach (var anchor in buttons)
+        AtkComponentRadioButton* match = null;
+        for (var i = 0; i < manager->NodeListCount; i++)
         {
-            var yTolerance = Math.Max(4f, anchor.Height * 0.35f);
-            var sizeTolerance = Math.Max(4f, Math.Max(anchor.Width, anchor.Height) * 0.25f);
-
-            var row = buttons
-                .Where(x =>
-                    Math.Abs(x.Y - anchor.Y) <= yTolerance &&
-                    Math.Abs(x.Width - anchor.Width) <= sizeTolerance &&
-                    Math.Abs(x.Height - anchor.Height) <= sizeTolerance)
-                .OrderBy(x => x.X)
-                .ToList();
-
-            if (row.Count < expectedCount)
+            var node = manager->NodeList[i];
+            var component = VisibleComponent(node, ComponentType.List);
+            if (component == null || node->ParentNode == null)
                 continue;
 
-            // 所有候选按钮都在同一行时，其他锚点只会产生相同结果。
-            if (row.Count == buttons.Count && row.Count == expectedCount)
-                return row;
+            var button = MatchCategoryGroup(addon, node, count, categoryIndex);
+            if (button == null)
+                continue;
 
-            for (var start = 0; start <= row.Count - expectedCount; start++)
+            // 存在多个符合结构的列表时，不按遍历顺序猜选。
+            if (match != null)
             {
-                var candidate = row
-                    .Skip(start)
-                    .Take(expectedCount)
-                    .ToList();
-
-                var score = HorizontalRowScore(candidate);
-                if (score >= bestScore)
-                    continue;
-
-                bestScore = score;
-                best = candidate;
+                grid = null;
+                return null;
             }
+
+            match = button;
+            grid = (AtkComponentList*)component;
         }
 
-        return best ?? [];
+        return match;
     }
 
-    private static float HorizontalRowScore(IReadOnlyList<NativeButton> row)
+    private static AtkComponentRadioButton* MatchCategoryGroup(
+        AtkUnitBase* addon, AtkResNode* listNode, int count, int categoryIndex)
     {
-        if (row.Count <= 1)
-            return 0f;
+        // count 由 byte 类型的 Shade 分组得到，上限 256。
+        Span<(uint Id, nint Address)> buttons = stackalloc (uint, nint)[count];
+        var manager = &addon->UldManager;
+        AtkResNode* group = null;
+        var found = 0;
+        for (var i = 0; i < manager->NodeListCount; i++)
+        {
+            var node = manager->NodeList[i];
+            if (node == null || node->ParentNode == null || node->ParentNode->ParentNode != listNode->ParentNode)
+                continue;
 
-        var averageY = row.Average(x => x.Y);
-        var yVariance = row.Sum(x => MathF.Abs(x.Y - averageY));
+            var component = VisibleComponent(node, ComponentType.RadioButton);
+            if (component == null)
+                continue;
 
-        var gaps = new List<float>(row.Count - 1);
-        for (var i = 1; i < row.Count; i++)
-            gaps.Add(row[i].X - row[i - 1].X);
+            // 必须是同一组的完整分类，不能混入其他单选按钮。
+            if (found == count || (group != null && node->ParentNode != group))
+                return null;
 
-        var averageGap = gaps.Average();
-        var gapVariance = gaps.Sum(x => MathF.Abs(x - averageGap));
+            group = node->ParentNode;
+            buttons[found++] = (node->NodeId, (nint)component);
+        }
 
-        var averageWidth = row.Average(x => x.Width);
-        var averageHeight = row.Average(x => x.Height);
-        var sizeVariance = row.Sum(x =>
-            MathF.Abs(x.Width - averageWidth) +
-            MathF.Abs(x.Height - averageHeight));
+        if (found != count)
+            return null;
 
-        return yVariance + gapVariance + sizeVariance;
+        buttons.Sort();
+        for (var i = 1; i < count; i++)
+        {
+            if (buttons[i - 1].Id == buttons[i].Id)
+                return null;
+        }
+
+        return (AtkComponentRadioButton*)buttons[categoryIndex].Address;
+    }
+
+    private static AtkComponentBase* VisibleComponent(AtkResNode* node, ComponentType type)
+    {
+        if (node == null || node->GetNodeType() != NodeType.Component || !node->IsVisible())
+            return null;
+
+        var component = node->GetComponent();
+        return component != null && component->GetComponentType() == type ? component : null;
     }
 
     private NativeList? FindColorList(AtkUnitBase* addon, byte shade)
     {
-        // 在采样和延迟点击前都确认分类，防止用户切换分类后点到同一位置。
-        var categoryButtons = FindCategoryButtons(addon);
-        var categoryIndex = shadeOrder.IndexOf(shade);
-        if (categoryIndex < 0 || categoryIndex >= categoryButtons.Count || !IsNativeButtonChecked(categoryButtons[categoryIndex]))
+        var button = FindPalette(addon, shadeOrder.IndexOf(shade), out var list);
+        if (button == null || !button->IsSelected || list == null || list->ListLength <= 0)
             return null;
 
-        var categoryBottom = categoryButtons.Max(x => x.Y + x.Height);
-        var expectedCount = dyesByShade[shade].Count;
-        return ChooseColorList(CollectLists(addon), expectedCount, categoryBottom);
-    }
-
-    private static NativeList? ChooseColorList(List<NativeList> lists, int expectedCount, float categoryBottom)
-    {
-        NativeList? best = null;
-        var bestScore = double.MaxValue;
-
-        foreach (var list in lists)
-        {
-            if (list.ListLength <= 0)
-                continue;
-
-            // 染色颜色区域是多列网格。多列属性越明显，优先级越高。
-            var gridLike =
-                list.ColumnCount > 1 ||
-                list.NumVisibleColumns > 1 ||
-                list.ColumnStepX != 0;
-
-            var countPenalty = Math.Abs(list.ListLength - expectedCount) * 500.0;
-
-            var gridPenalty = gridLike ? 0.0 : 1500.0;
-            var positionPenalty = list.Y < categoryBottom - 4f
-                ? 1000.0
-                : 0.0;
-
-            var visibilityPenalty = list.NumVisibleItems <= 0 ? 500.0 : 0.0;
-            var interactionPenalty = list.IsItemInteractionEnabled ? 0.0 : 250.0;
-            var sizePenalty = list.Width < 40f || list.Height < 30f ? 500.0 : 0.0;
-
-            // 精确匹配当前 Shade 的 Stain 数量时强烈优先。
-            var exactCountBonus = list.ListLength == expectedCount
-                ? -2000.0
-                : 0.0;
-
-            var score =
-                countPenalty +
-                gridPenalty +
-                positionPenalty +
-                visibilityPenalty +
-                interactionPenalty +
-                sizePenalty +
-                exactCountBonus;
-
-            if (score >= bestScore)
-                continue;
-
-            bestScore = score;
-            best = list;
-        }
-
-        return best;
-    }
-
-    private static unsafe List<NativeList> CollectLists(AtkUnitBase* addon)
-    {
-        var result = new List<NativeList>();
-        var visitedManagers = new HashSet<nint>();
-        var visitedLists = new HashSet<nint>();
-        var addonScale = addon->Scale <= 0f ? 1f : addon->Scale;
-
-        CollectListsRecursive(
-            &addon->UldManager,
-            addonScale,
-            result,
-            visitedManagers,
-            visitedLists);
-
-        return result;
-    }
-
-    private static unsafe void CollectListsRecursive(
-        AtkUldManager* manager,
-        float addonScale,
-        List<NativeList> result,
-        HashSet<nint> visitedManagers,
-        HashSet<nint> visitedLists)
-    {
-        if (manager == null || manager->NodeList == null || manager->NodeListCount == 0)
-            return;
-
-        if (!visitedManagers.Add((nint)manager))
-            return;
-
-        for (var i = 0; i < manager->NodeListCount; i++)
-        {
-            var node = manager->NodeList[i];
-            if (node == null || !node->IsVisible() || node->GetNodeType() != NodeType.Component)
-                continue;
-
-            var component = node->GetComponent();
-            if (component == null)
-                continue;
-
-            var type = component->GetComponentType();
-            if (type == ComponentType.List || type == ComponentType.TreeList)
-            {
-                var listAddress = (nint)component;
-                if (visitedLists.Add(listAddress))
-                {
-                    var list = (AtkComponentList*)component;
-                    var width = MathF.Abs(node->Width * node->ScaleX * addonScale);
-                    var height = MathF.Abs(node->Height * node->ScaleY * addonScale);
-
-                    result.Add(new NativeList(
-                        listAddress,
-                        node->NodeId,
-                        node->ScreenX,
-                        node->ScreenY,
-                        width,
-                        height,
-                        list->ListLength,
-                        list->SelectedItemIndex,
-                        list->ColumnCount,
-                        list->ColumnStepX,
-                        list->NumVisibleColumns,
-                        list->NumVisibleRows,
-                        list->NumVisibleItems,
-                        list->ItemWidth,
-                        list->ItemHeight,
-                        list->IsItemInteractionEnabled));
-                }
-            }
-
-            // List 本身和其他容器组件都可能再包含子组件。
-            CollectListsRecursive(
-                &component->UldManager,
-                addonScale,
-                result,
-                visitedManagers,
-                visitedLists);
-        }
-    }
-
-    private static unsafe List<NativeButton> CollectTopLevelButtons(AtkUnitBase* addon)
-    {
-        var result = new List<NativeButton>();
-        if (addon->UldManager.NodeList == null)
-            return result;
-
-        var addonScale = addon->Scale <= 0f ? 1f : addon->Scale;
-
-        for (var i = 0; i < addon->UldManager.NodeListCount; i++)
-        {
-            var node = addon->UldManager.NodeList[i];
-            if (node == null || !node->IsVisible() || node->GetNodeType() != NodeType.Component)
-                continue;
-
-            var component = node->GetComponent();
-            if (component == null)
-                continue;
-
-            var type = component->GetComponentType();
-            if (type != ComponentType.RadioButton)
-                continue;
-
-            var width = MathF.Abs(node->Width * node->ScaleX * addonScale);
-            var height = MathF.Abs(node->Height * node->ScaleY * addonScale);
-            if (width < 4f || height < 4f)
-                continue;
-
-            result.Add(new NativeButton(
-                (nint)component,
-                node->ScreenX,
-                node->ScreenY,
-                width,
-                height,
-                HasEllipticalCollision(component)));
-        }
-
-        return result;
-    }
-
-    private static unsafe bool HasEllipticalCollision(AtkComponentBase* component)
-    {
-        if (component == null || component->UldManager.NodeList == null)
-            return false;
-
-        for (var i = 0; i < component->UldManager.NodeListCount; i++)
-        {
-            var node = component->UldManager.NodeList[i];
-            if (node != null && node->IsEllipticalCollision)
-                return true;
-        }
-
-        return false;
+        var grid = new GridIdentity((nint)list, (nint)button, list->ListLength);
+        return new NativeList(grid, list->SelectedItemIndex);
     }
 
     private static Vector4 ToImGuiColor(uint rgb)
@@ -906,29 +675,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             (uint)Math.Round(Color.Z * 255f);
     }
 
-    private readonly record struct NativeButton(
-        nint ButtonAddress,
-        float X,
-        float Y,
-        float Width,
-        float Height,
-        bool HasEllipticalCollision);
+    private readonly record struct GridIdentity(nint ListAddress, nint CategoryAddress, int ListLength);
 
-    private readonly record struct NativeList(
-        nint ListAddress,
-        uint NodeId,
-        float X,
-        float Y,
-        float Width,
-        float Height,
-        int ListLength,
-        int SelectedItemIndex,
-        short ColumnCount,
-        short ColumnStepX,
-        short NumVisibleColumns,
-        short NumVisibleRows,
-        short NumVisibleItems,
-        short ItemWidth,
-        short ItemHeight,
-        bool IsItemInteractionEnabled);
+    private readonly record struct NativeList(GridIdentity Grid, int SelectedItemIndex);
 }
