@@ -19,7 +19,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private const float WindowWidth = 350f;
     private const float Gap = 6f;
     private const int SelectionTimeoutMs = 6000;
-    private const int CurrentCategoryColorIndexOffset = 1;
 
     private static readonly TimeSpan InitialSelectionDelay = TimeSpan.FromMilliseconds(30);
     private static readonly TimeSpan UiPollDelay = TimeSpan.FromMilliseconds(90);
@@ -61,27 +60,33 @@ public sealed unsafe class Plugin : IDalamudPlugin
         shadeOrder.Clear();
         dyesByShade.Clear();
 
+        var gridEntries = new List<DyeEntry>();
         var sheet = Svc.Data.GetExcelSheet<Stain>();
         foreach (var stain in sheet)
         {
-            if (stain.RowId == 0 || stain.RowId > byte.MaxValue)
+            if (stain.RowId > byte.MaxValue)
                 continue;
 
             var name = stain.Name.ToString();
-            if (string.IsNullOrWhiteSpace(name))
+            if (stain.RowId != 0 && string.IsNullOrWhiteSpace(name))
                 continue;
 
-            dyes.Add(new DyeEntry(
+            var entry = new DyeEntry(
                 (byte)stain.RowId,
                 name,
                 ToImGuiColor(stain.Color),
                 (byte)stain.Shade,
-                (byte)stain.SubOrder));
+                (byte)stain.SubOrder);
+
+            // No Color（RowId 0）占用原生网格的首格，但不作为可搜索的染剂。
+            gridEntries.Add(entry);
+            if (entry.StainId != 0)
+                dyes.Add(entry);
         }
 
         dyes.Sort(static (a, b) => a.StainId.CompareTo(b.StainId));
 
-        foreach (var group in dyes
+        foreach (var group in gridEntries
                      .GroupBy(x => x.Shade)
                      .OrderBy(x => x.Key))
         {
@@ -313,15 +318,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         if (categoryButton->IsSelected)
         {
-            // 目标颜色已经位于当前分类时，不触发分类切换。
-            // 仅 Shade == 2 的同分类选择补上 1 格。
-            // 其他 Shade 和跨分类路径保留 v0.7 的索引。
-            // 偏移随本次选择传递，刷新和重试时也使用同一个索引基准。
-            var colorIndexOffset = dye.Shade == 2 ? CurrentCategoryColorIndexOffset : 0;
             selectionStatus = $"当前分类已就绪，正在定位 {dye.Name}";
             Schedule(
-                () => WaitForColorGrid(
-                    dye, generation, deadline, null, colorIndexOffset),
+                () => WaitForColorGrid(dye, generation, deadline, null),
                 UiPollDelay);
             return;
         }
@@ -369,7 +368,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         // 使用真实时间等待，避免高帧率下两三个 tick 只有十几毫秒。
         Schedule(
-            () => WaitForColorGrid(dye, generation, deadline, null, 0),
+            () => WaitForColorGrid(dye, generation, deadline, null),
             CategorySettleDelay);
     }
 
@@ -377,8 +376,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         DyeEntry dye,
         int generation,
         long deadline,
-        NativeList? previousSample,
-        int colorIndexOffset)
+        NativeList? previousSample)
     {
         if (!IsSelectionActive(generation))
             return;
@@ -393,7 +391,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (addon == null)
             return;
 
-        if (!TryGetColorIndex(dye, colorIndexOffset, out var colorIndex))
+        if (!TryGetColorIndex(dye, out var colorIndex))
         {
             selectionStatus = $"无法确定 {dye.Name} 在分类中的位置";
             return;
@@ -403,7 +401,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (colorList == null)
         {
             Retry(
-                () => WaitForColorGrid(dye, generation, deadline, null, colorIndexOffset),
+                () => WaitForColorGrid(dye, generation, deadline, null),
                 "等待目标分类的颜色列表");
             return;
         }
@@ -412,7 +410,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (info != previousSample)
         {
             Retry(
-                () => WaitForColorGrid(dye, generation, deadline, info, colorIndexOffset),
+                () => WaitForColorGrid(dye, generation, deadline, info),
                 $"颜色列表正在稳定 {dye.Name}");
             return;
         }
@@ -443,7 +441,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 generation,
                 deadline,
                 colorIndex,
-                colorIndexOffset,
                 info.Grid),
             ColorClickDelay);
     }
@@ -453,7 +450,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
         int generation,
         long deadline,
         int colorIndex,
-        int colorIndexOffset,
         GridIdentity expected)
     {
         if (!IsSelectionActive(generation))
@@ -482,7 +478,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             selectionStatus = $"颜色列表发生变化，重新定位 {dye.Name}";
             Schedule(
-                () => WaitForColorGrid(dye, generation, deadline, null, colorIndexOffset),
+                () => WaitForColorGrid(dye, generation, deadline, null),
                 UiPollDelay);
             return;
         }
@@ -493,7 +489,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             selectionStatus = $"等待 {dye.Name} 对应的列表项目";
             Schedule(
-                () => WaitForColorGrid(dye, generation, deadline, null, colorIndexOffset),
+                () => WaitForColorGrid(dye, generation, deadline, null),
                 UiPollDelay);
             return;
         }
@@ -538,19 +534,15 @@ public sealed unsafe class Plugin : IDalamudPlugin
         data->ListItemData.MouseModifier = default;
     }
 
-    private bool TryGetColorIndex(DyeEntry dye, int colorIndexOffset, out int colorIndex)
+    private bool TryGetColorIndex(DyeEntry dye, out int colorIndex)
     {
         colorIndex = -1;
 
-        if (!dyesByShade.TryGetValue(dye.Shade, out var shadeDyes))
+        if (dye.StainId == 0 || !dyesByShade.TryGetValue(dye.Shade, out var shadeDyes))
             return false;
 
-        var orderedIndex = shadeDyes.FindIndex(x => x.StainId == dye.StainId);
-        if (orderedIndex < 0)
-            return false;
-
-        colorIndex = orderedIndex + colorIndexOffset;
-        return true;
+        colorIndex = shadeDyes.FindIndex(x => x.StainId == dye.StainId);
+        return colorIndex >= 0;
     }
 
     private bool IsSelectionActive(int generation)
