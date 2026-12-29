@@ -1,5 +1,7 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.Addon.Lifecycle;
+using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
 using Dalamud.Interface.Utility;
 using Dalamud.Plugin;
 using ECommons;
@@ -35,17 +37,20 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private int selectionGeneration;
     private bool dyePanelVisible;
     private nint dyePanelAddress;
+    private int? pendingColorClick;
 
     public Plugin(IDalamudPluginInterface pluginInterface)
     {
         ECommonsMain.Init(pluginInterface, this);
         LoadDyes();
+        Svc.AddonLifecycle.RegisterListener(AddonEvent.PreReceiveEvent, DyeAddonName, OnDyeEvent);
         Svc.PluginInterface.UiBuilder.Draw += Draw;
     }
 
     public void Dispose()
     {
         selectionGeneration++;
+        Svc.AddonLifecycle.UnregisterListener(AddonEvent.PreReceiveEvent, DyeAddonName, OnDyeEvent);
         Svc.PluginInterface.UiBuilder.Draw -= Draw;
         ECommonsMain.Dispose();
     }
@@ -427,15 +432,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
         }
 
-        // SelectItem(dispatchEvent: true) 只会触发 ListItemSelect。
-        // 对染色面板来说，这一步主要负责把列表焦点和高亮移动到目标项。
-        // 真正等价于鼠标点击颜色格的事件是 ListItemClick。
-        // 先选中，稍等一个很短的真实时间，再由 AtkComponentList 自己
-        // 通过 DispatchItemEvent 构造完整事件数据并派发点击事件。
-        // 全程不手工调用 AtkEventListener.ReceiveEvent。
+        // 先移动高亮，给原生面板时间更新预览。
         list->SelectItem(colorIndex, dispatchEvent: true);
 
-        selectionStatus = $"已定位 {dye.Name}，正在触发原生点击";
+        selectionStatus = $"已定位 {dye.Name}";
 
         Schedule(
             () => DispatchTargetColorClick(
@@ -468,6 +468,13 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var addon = GetDyeAddon();
         if (addon == null)
             return;
+
+        // 原生选择已生效时，不再对同一颜色派发点击。
+        if (GetSelectedStain() == dye.StainId)
+        {
+            selectionStatus = $"已选择 {dye.Name}";
+            return;
+        }
 
         var colorList = FindColorList(addon, dye.Shade);
         // SelectItem 会更新选中项，派发前只比较网格身份和长度。
@@ -502,17 +509,33 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (list->SelectedItemIndex != colorIndex)
             list->SelectItem(colorIndex, dispatchEvent: false);
 
-        // DispatchItemEvent 是 AtkComponentList 自身提供的原生入口。
-        // 它会为指定列表项构造正确的事件上下文，避免 v0.4 中
-        // 手工调用 Listener.ReceiveEvent 导致的无效事件数据与崩溃。
-        list->DispatchItemEvent(colorIndex, AtkEventType.ListItemClick);
+        // 让列表构造完整事件数据，仅在本次同步派发期间指定鼠标按键。
+        pendingColorClick = colorIndex;
+        try
+        {
+            list->DispatchItemEvent(colorIndex, AtkEventType.ListItemClick);
+        }
+        finally
+        {
+            pendingColorClick = null;
+        }
 
-        // 到这里已经完成两件事：
-        // 1. SelectItem 将目标颜色格移动到原生列表选中/高亮状态。
-        // 2. DispatchItemEvent(ListItemClick) 将真实的颜色格点击交给原生列表处理。
-        // 不再读取 AgentColorant.SelectedStain 做二次确认，也不再安排任何重试。
-        // 染色面板后续如何更新完全交给游戏自身。
         selectionStatus = $"已选择 {dye.Name}";
+    }
+
+    private void OnDyeEvent(AddonEvent _, AddonArgs args)
+    {
+        if (pendingColorClick is not int index || args is not AddonReceiveEventArgs evt ||
+            evt.Addon.Address != dyePanelAddress || (AtkEventType)evt.AtkEventType != AtkEventType.ListItemClick)
+            return;
+
+        var data = (AtkEventData*)evt.AtkEventData;
+        if (data == null || data->ListItemData.SelectedIndex != index)
+            return;
+
+        pendingColorClick = null;
+        data->ListItemData.MouseButtonId = 0; // 左键
+        data->ListItemData.MouseModifier = default;
     }
 
     private bool TryGetColorIndex(DyeEntry dye, int colorIndexOffset, out int colorIndex)
